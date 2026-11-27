@@ -1295,8 +1295,8 @@ currency=NT\$
 usd_rate=10
 budget=1000
 credit_total=1000
-credit_start=$(date -u -v-10d +%Y-%m-%d)
-credit_end=$(date -u -v+10d +%Y-%m-%d)
+credit_start=$(date -u -v-100d +%Y-%m-%d)
+credit_end=$(date -u -v+100d +%Y-%m-%d)
 credit_left=900
 credit_left_at=$today
 price=gemini-4-neon 3 15
@@ -1327,7 +1327,7 @@ expect_contains "**Vertex AI**"
 # US$18 at 10 to the dollar leaves 720 of 1000: 28% of the credit used,
 # with half the trial gone, and 180 of a 1000 budget this month.
 expect_contains "Credit:     [████░░░░│░░░░░░░]  28% used"
-expect_contains "Ends $(date -j -v+10d '+%-d %b') 00:00"
+expect_contains "Ends $(date -j -v+100d '+%-d %b') 00:00"
 expect_contains "Month:"
 expect_contains "18% used"
 expect_contains "Resets 1 "
