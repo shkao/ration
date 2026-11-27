@@ -40,12 +40,35 @@ Point SwiftBar at the folder `install.sh` prints (**Preferences > Plugins > Plug
 | **Codex** | Codex app or CLI signed in (`codex login`) | 5-hour and weekly limits from ChatGPT's usage endpoint, falling back to local session snapshots |
 | **Claude** | Claude Code signed in (`/login`) on a Pro, Max, Team, or Enterprise plan | 5-hour, weekly, and per-model weekly limits, the numbers `/usage` shows |
 | **Antigravity** | [`antigravity-usage`](https://github.com/skainguyen1412/antigravity-usage) (`npm install -g antigravity-usage`, then `antigravity-usage login`) | Two weekly quotas: Gemini models, and Claude plus GPT models |
+| **Vertex AI** | `gcloud` Application Default Credentials and a config file (below) | Token spend from Cloud Monitoring, priced against a trial credit and a monthly budget |
 
 To watch only some of them, list the ones to keep in `~/.config/ration/providers`. Ration never fetches the rest; delete the file to show everything again.
 
 ```bash
 mkdir -p ~/.config/ration && printf 'codex\nclaude\n' > ~/.config/ration/providers
 ```
+
+### Vertex AI credit
+
+For models you run on Vertex AI, such as Gemini through `agy` with Application Default Credentials, Ration tracks spend instead of a quota. Google has no API for a credit's balance, so read it off the Billing page's Credits tab and write it down with the day you read it:
+
+```bash
+cat > ~/.config/ration/vertex <<'EOF'
+project=my-project
+gcloud_config=~/.config/gcloud
+currency=US$
+usd_rate=1
+budget=50
+credit_total=300
+credit_start=2026-11-03
+credit_end=2027-02-03
+credit_left=281.40
+credit_left_at=2026-11-27
+price=gemini-4-neon 3 15
+EOF
+```
+
+`price` lines give US$ per million input and output tokens, one per model; `usd_rate` converts to your billing currency. Ration counts the tokens Cloud Monitoring has recorded since `credit_left_at` and shows a **Credit** bar paced to `credit_end` and a **Month** bar against `budget`. It's an estimate that errs high: cached input is priced in full, and VMs and storage aren't counted. Monitoring keeps six weeks, so Ration keeps daily totals in `~/.config/ration/vertex-ledger.tsv`. Update `credit_left` and `credit_left_at` whenever you check the real balance.
 
 ### More than one Claude account
 

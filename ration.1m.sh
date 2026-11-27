@@ -3,7 +3,7 @@
 # <xbar.version>v3.1</xbar.version>
 # <xbar.author>Allen Kao</xbar.author>
 # <xbar.author.github>shkao</xbar.author.github>
-# <xbar.desc>Rations your AI quotas: tracks Copilot, Codex, Claude, and Antigravity pace so they last until reset</xbar.desc>
+# <xbar.desc>Rations your AI quotas: tracks Copilot, Codex, Claude, Antigravity, and Vertex AI pace so they last until reset</xbar.desc>
 # <xbar.dependencies>jq,awk</xbar.dependencies>
 # <swiftbar.hideAbout>true</swiftbar.hideAbout>
 # <swiftbar.hideRunInTerminal>true</swiftbar.hideRunInTerminal>
@@ -51,7 +51,7 @@ LOGO_CLAUDE="iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAQAAACROWYpAAAACXBIWXMAABYlAAAWJQF
 # on every SwiftBar launch instead of only when the user clicks the menu item.
 LOGIN_SCRIPT="${HOME}/.ration-helpers/ration-login.sh"
 BAR_WIDTH=16
-PROVIDERS=("copilot" "codex" "claude" "antigravity")
+PROVIDERS=("copilot" "codex" "claude" "antigravity" "vertex")
 
 # Last successful API response, so going offline shows stale data instead of errors.
 CACHE_DIR="${HOME}/Library/Caches/ration"
@@ -285,16 +285,18 @@ print_limit_line() {
     "${label}:" "$bar" "$rounded" "$color"
 }
 
+# Rows may carry a fifth field naming what happens at the reset epoch;
+# "Resets" when absent. A credit that runs out uses "Ends".
 print_quota_rows() {
-  local rows="$1" label used reset_epoch elapsed
-  while IFS=$'\t' read -r label used reset_epoch elapsed; do
+  local rows="$1" label used reset_epoch elapsed verb
+  while IFS=$'\t' read -r label used reset_epoch elapsed verb; do
     [[ -z "$label" ]] && continue
     if [[ "$used" == "unavailable" ]]; then
       echo "${label}: usage unavailable | size=11 color=${ORANGE}"
       continue
     fi
     print_limit_line "$label" "$used" "$(pace_color "$used" "$elapsed")" "$elapsed"
-    echo "Resets $(format_reset "$reset_epoch") | size=11 color=${SECONDARY_COLOR}"
+    echo "${verb:-Resets} $(format_reset "$reset_epoch") | size=11 color=${SECONDARY_COLOR}"
   done <<< "$rows"
 }
 
@@ -333,7 +335,7 @@ color_rank() {
 
 update_header_from_rows() {
   local provider="$1" rows="$2" label used elapsed quota_rank current_rank
-  while IFS=$'\t' read -r label used _ elapsed; do
+  while IFS=$'\t' read -r label used _ elapsed _; do
     [[ -z "$label" ]] && continue
     if [[ "$used" == "unavailable" ]]; then
       if [[ "$HEADER_COLOR" == "$GREEN" ]]; then
@@ -519,6 +521,226 @@ antigravity_present() { [[ "$AGY_STATE" != "absent" ]]; }
 antigravity_welcome() {
   echo "For Antigravity (Node.js/npm): | size=12"
   echo "npm install -g antigravity-usage && antigravity-usage login | font=Menlo size=11 color=${SECONDARY_COLOR}"
+}
+
+# Vertex AI token spend against a free-trial credit and a monthly budget,
+# for models run through Vertex (agy with Application Default Credentials).
+# Google has no API for the credit balance, so the balance read off the
+# Billing page goes in the config, and Ration subtracts the tokens Cloud
+# Monitoring has counted since that day, priced from the config. That is an
+# estimate that errs high: input is priced in full though cached reads cost
+# less, and only AI tokens count, not VMs or storage. Config, one KEY=value
+# per line in CONFIG_DIR/vertex (price repeats, one per model):
+#   project=kasumi-infra          gcloud_config=~/.config/gcloud-kasumi
+#   currency=NT$  usd_rate=32.42  budget=1600
+#   credit_total=9727  credit_start=2026-11-03  credit_end=2027-02-03
+#   credit_left=9102.15  credit_left_at=2026-11-27
+#   price=gemini-4-neon 3 15      (US$ per 1M input and output tokens)
+GCLOUD_BIN="${RATION_GCLOUD-$(command -v gcloud)}"
+VERTEX_CONFIG_FILE="${CONFIG_DIR}/vertex"
+# Monitoring keeps six weeks of points, so this ledger of daily token totals
+# is the only record of older days; it lives beside the config, not in the
+# cache dir, so clearing caches can't lose it. Lines: UTC date, model, type
+# (input or output), tokens.
+VERTEX_LEDGER="${CONFIG_DIR}/vertex-ledger.tsv"
+VERTEX_MIN_INTERVAL=900
+VERTEX_API="https://monitoring.googleapis.com/v3/projects"
+VERTEX_STATE="absent" # absent (no config) | ok | error
+VERTEX_ROWS=""        # one budget per line: label, used%, reset epoch, elapsed%, verb
+VERTEX_NOTE=""
+VERTEX_FETCHED=""
+VERTEX_ASOF=""
+
+vertex_conf() {  # KEY: its first value in the config
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$VERTEX_CONFIG_FILE" 2>/dev/null | head -1
+}
+
+# Epoch of local midnight on a YYYY-MM-DD date.
+day_epoch() {
+  date -j -f '%Y-%m-%d %H:%M:%S' "$1 00:00:00" +%s 2>/dev/null
+}
+
+# The token travels on curl's stdin, never in argv where `ps` would show it.
+vertex_request() {  # TOKEN PROJECT START END
+  printf 'Authorization: Bearer %s\nx-goog-user-project: %s\n' "$1" "$2" \
+    | "$CURL_BIN" -sS -G -H @- -A ration -w '\n%{http_code}' \
+      --data-urlencode 'filter=metric.type="aiplatform.googleapis.com/publisher/online_serving/token_count"' \
+      --data-urlencode "interval.startTime=$3" \
+      --data-urlencode "interval.endTime=$4" \
+      --data-urlencode 'aggregation.alignmentPeriod=3600s' \
+      --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
+      --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+      --data-urlencode 'aggregation.groupByFields=resource.label.model_user_id' \
+      --data-urlencode 'aggregation.groupByFields=metric.label.type' \
+      "${VERTEX_API}/$2/timeSeries"
+}
+
+# Fold the last days of hourly token counts into the ledger. The first fetch
+# backfills the six weeks Monitoring holds; later ones refetch from two days
+# back and replace yesterday and today, whose counts may still grow. The
+# oldest fetched day starts mid-hour, so it only fills a gap. Gcloud mints
+# the access token from the ADC refresh token, which Google never rotates,
+# so asking for one can't sign anything else out.
+vertex_update_ledger() {
+  local project="$1" gcloud_config="$2" token since keep_from response body days
+  [[ -z "$GCLOUD_BIN" || -z "$CURL_BIN" ]] && return 1
+  token="$(CLOUDSDK_CONFIG="$gcloud_config" run_with_timeout "$GCLOUD_BIN" \
+    auth application-default print-access-token 2>/dev/null)"
+  [[ -n "$token" ]] || return 1
+  if [[ -s "$VERTEX_LEDGER" ]]; then
+    since="$(date -u -v-2d +%Y-%m-%d)"
+    keep_from="$(date -u -v-1d +%Y-%m-%d)"
+  else
+    since="$(date -u -v-41d +%Y-%m-%d)"
+    keep_from="$since"
+  fi
+  response="$(run_with_timeout vertex_request "$token" "$project" \
+    "${since}T00:00:00Z" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
+  [[ "${response##*$'\n'}" == "200" ]] || return 1
+  body="${response%$'\n'*}"
+  # shellcheck disable=SC2016
+  days="$("$JQ_BIN" -r '.timeSeries[]?
+    | .resource.labels.model_user_id as $m | .metric.labels.type as $t
+    | .points[] | [.interval.endTime[0:10], $m, $t, .value.int64Value] | @tsv' \
+    <<< "$body" 2>/dev/null)" || return 1
+  write_cache "$VERTEX_LEDGER" "$(
+    { [[ -s "$VERTEX_LEDGER" ]] && awk -F'\t' -v from="$keep_from" \
+        '$1 < from' "$VERTEX_LEDGER"
+      [[ -n "$days" ]] && awk -F'\t' -v from="$keep_from" -v OFS='\t' \
+        '$1 >= from { sum[$1 OFS $2 OFS $3] += $4 }
+         END { for (k in sum) print k, sum[k] }' <<< "$days"
+    } | sort)"
+}
+
+# US$ spent since a UTC date, a tab, and the tokens of models the config
+# prices at nothing (agy's own helpers run on Flash models).
+vertex_spend() {  # SINCE
+  local prices
+  prices="$(sed -n 's/^[[:space:]]*price[[:space:]]*=[[:space:]]*//p' "$VERTEX_CONFIG_FILE")"
+  awk -F'\t' -v since="$1" -v prices="$prices" '
+    BEGIN {
+      n = split(prices, line, "\n")
+      for (i = 1; i <= n; i++) {
+        split(line[i], f, " ")
+        if (f[1] != "") { price[f[1] "\tinput"] = f[2]; price[f[1] "\toutput"] = f[3] }
+      }
+    }
+    $1 >= since {
+      key = $2 "\t" $3
+      if (key in price) usd += $4 * price[key] / 1e6
+      else unpriced += $4
+    }
+    END { printf "%.4f\t%d\n", usd, unpriced }' "$VERTEX_LEDGER" 2>/dev/null
+}
+
+vertex_fetch() {
+  [[ -s "$VERTEX_CONFIG_FILE" ]] || return 0
+  local project gcloud_config now mtime=0
+  project="$(vertex_conf project)"
+  gcloud_config="$(vertex_conf gcloud_config)"
+  gcloud_config="${gcloud_config/#\~/$HOME}"
+  now="$(date +%s)"
+  [[ -s "$VERTEX_LEDGER" ]] && mtime="$(stat -f %m "$VERTEX_LEDGER" 2>/dev/null)"
+  if (( now - mtime >= VERTEX_MIN_INTERVAL )); then
+    if vertex_update_ledger "$project" "$gcloud_config"; then
+      VERTEX_FETCHED="$(stamp)"
+    elif [[ -s "$VERTEX_LEDGER" ]]; then
+      VERTEX_ASOF="$(stamp "$VERTEX_LEDGER")"
+    else
+      VERTEX_STATE="error"
+      return 0
+    fi
+  else
+    VERTEX_FETCHED="$(stamp "$VERTEX_LEDGER")"
+  fi
+  VERTEX_STATE="ok"
+  vertex_summarize "$now"
+}
+
+# Build the Credit and Month rows and the note under them.
+vertex_summarize() {
+  local now="$1" currency rate budget total start end left left_at spend usd
+  local unpriced start_epoch end_epoch month_epoch next_epoch left_now month
+  currency="$(vertex_conf currency)"
+  rate="$(vertex_conf usd_rate)"; rate="${rate:-1}"
+  budget="$(vertex_conf budget)"
+  total="$(vertex_conf credit_total)"
+  start="$(vertex_conf credit_start)"
+  end="$(vertex_conf credit_end)"
+  left="$(vertex_conf credit_left)"
+  left_at="$(vertex_conf credit_left_at)"
+  VERTEX_ROWS=""
+  local notes=()
+  if [[ -n "$total" && -n "$left" && -n "$left_at" ]]; then
+    start_epoch="$(day_epoch "${start:-$left_at}")"
+    end_epoch="$(day_epoch "$end")"
+    spend="$(vertex_spend "$left_at")"
+    usd="${spend%%$'\t'*}"
+    left_now="$(awk -v l="$left" -v u="$usd" -v r="$rate" 'BEGIN { printf "%.0f", l - u * r }')"
+    if [[ -n "$end_epoch" ]] && (( now < end_epoch )); then
+      VERTEX_ROWS+="$(awk -v t="$total" -v l="$left_now" -v s="$start_epoch" \
+        -v e="$end_epoch" -v n="$now" 'BEGIN {
+          printf "Credit\t%.2f\t%d\t%.2f\tEnds\n", (t - l) / t * 100, e, (n - s) / (e - s) * 100 }')"$'\n'
+    fi
+    notes+=("≈ ${currency}${left_now} credit left")
+  fi
+  if [[ -n "$budget" ]]; then
+    month="$(date -u +%Y-%m-01)"
+    month_epoch="$(day_epoch "$month")"
+    next_epoch="$(day_epoch "$(date -j -v1d -v+1m +%Y-%m-%d)")"
+    spend="$(vertex_spend "$month")"
+    usd="${spend%%$'\t'*}"
+    VERTEX_ROWS+="$(awk -v u="$usd" -v r="$rate" -v b="$budget" -v s="$month_epoch" \
+      -v e="$next_epoch" -v n="$now" 'BEGIN {
+        printf "Month\t%.2f\t%d\t%.2f\n", u * r / b * 100, e, (n - s) / (e - s) * 100 }')"$'\n'
+    notes+=("$(awk -v u="$usd" -v r="$rate" -v c="$currency" -v b="$budget" \
+      'BEGIN { printf "%s%.0f of %s%s this month", c, u * r, c, b }')")
+  fi
+  unpriced="$(vertex_spend "${left_at:-$month}")"
+  unpriced="${unpriced#*$'\t'}"
+  (( ${unpriced:-0} > 0 )) && notes+=("$(awk -v t="$unpriced" \
+    'BEGIN { printf "+%.0fk tokens on unpriced models", t / 1000 }')")
+  VERTEX_ROWS="${VERTEX_ROWS%$'\n'}"
+  VERTEX_NOTE="$(IFS='|'; printf '%s' "${notes[*]}" | sed 's/|/ · /g')"
+}
+
+vertex_export() {
+  declare -p VERTEX_STATE VERTEX_ROWS VERTEX_NOTE VERTEX_FETCHED VERTEX_ASOF
+}
+
+vertex_postprocess() { :; }
+vertex_label() { echo "Vertex AI"; }
+# Gemini on Vertex reaches Ration through agy, so it borrows that mark.
+vertex_logo() { echo "$LOGO_ANTIGRAVITY"; }
+vertex_has_data() { [[ "$VERTEX_STATE" == "ok" && -n "$VERTEX_ROWS" ]]; }
+vertex_rows() { vertex_has_data && selected_rows "$VERTEX_ROWS" "${1:-}"; }
+vertex_update_header() {
+  local rows
+  rows="$(vertex_rows "${1:-}")" && update_header_from_rows "$(vertex_label)" "$rows"
+}
+
+vertex_render() {
+  [[ "$VERTEX_STATE" == "absent" ]] && return 0
+  echo "---"
+  echo "**Vertex AI** | md=true size=13"
+  if [[ "$VERTEX_STATE" == "error" ]]; then
+    echo "Spend unavailable · try: agy-neon --login | size=11 color=${ORANGE}"
+    return 0
+  fi
+  print_quota_rows "$VERTEX_ROWS"
+  [[ -n "$VERTEX_NOTE" ]] && echo "${VERTEX_NOTE} | size=11 color=${SECONDARY_COLOR}"
+  echo "AI tokens only, estimate · input priced in full | size=11 color=${SECONDARY_COLOR}"
+  local note="${VERTEX_FETCHED:+Vertex fetched at ${VERTEX_FETCHED}}"
+  [[ -n "$VERTEX_ASOF" ]] && note="cached from ${VERTEX_ASOF}"
+  [[ -n "$note" ]] && echo "${note} | size=11 color=${SECONDARY_COLOR}"
+}
+
+vertex_takeover() { return 1; }
+vertex_settings() { :; }
+vertex_present() { [[ "$VERTEX_STATE" != "absent" ]]; }
+vertex_welcome() {
+  echo "For Vertex AI credit (gcloud ADC): | size=12"
+  echo "write ~/.config/ration/vertex, see the README | font=Menlo size=11 color=${SECONDARY_COLOR}"
 }
 
 # Codex writes the rate limits returned with each response into its local

@@ -130,6 +130,7 @@ run_plugin() {
     RATION_AGY="${AGY_STUB:-}" \
     RATION_SECURITY="${SECURITY_STUB:-}" \
     RATION_CURL="${CURL_STUB:-}" \
+    RATION_GCLOUD="${GCLOUD_STUB:-}" \
     "$@" \
     "$PLUGIN" 2>/dev/null)"
 }
@@ -140,6 +141,7 @@ begin() {
   AGY_STUB=""
   SECURITY_STUB=""
   CURL_STUB=""
+  GCLOUD_STUB=""
   new_home
 }
 
@@ -1273,10 +1275,91 @@ run_plugin
 expect_contains "**Copilot**"
 expect_contains "**Codex**"
 
+# Vertex AI: a config, a gcloud stub that mints token "vtok", and a
+# Monitoring response under claude-api/vtok/timeSeries (the curl stub keys
+# responses by token and the URL's last segment).
+make_gcloud() {
+  GCLOUD_STUB="$TMP/gcloud-$RANDOM"
+  printf '#!/bin/bash\necho vtok\n' > "$GCLOUD_STUB"
+  chmod +x "$GCLOUD_STUB"
+}
+
+seed_vertex_config() {
+  local today
+  today="$(date -u +%Y-%m-%d)"
+  mkdir -p "$FAKE_HOME/.config/ration"
+  cat > "$FAKE_HOME/.config/ration/vertex" <<EOF
+project=p
+gcloud_config=$FAKE_HOME/gcloud
+currency=NT\$
+usd_rate=10
+budget=1000
+credit_total=1000
+credit_start=$(date -u -v-10d +%Y-%m-%d)
+credit_end=$(date -u -v+10d +%Y-%m-%d)
+credit_left=900
+credit_left_at=$today
+price=gemini-4-neon 3 15
+EOF
+}
+
+# One million Neon input and output tokens today (US$18) and 5,000 tokens
+# on a model the config doesn't price.
+seed_vertex_response() {
+  local now
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  mkdir -p "$FAKE_HOME/claude-api/vtok"
+  printf '%s\n200\n' "{\"timeSeries\":[
+    {\"resource\":{\"labels\":{\"model_user_id\":\"gemini-4-neon\"}},\"metric\":{\"labels\":{\"type\":\"input\"}},\"points\":[{\"interval\":{\"endTime\":\"$now\"},\"value\":{\"int64Value\":\"1000000\"}}]},
+    {\"resource\":{\"labels\":{\"model_user_id\":\"gemini-4-neon\"}},\"metric\":{\"labels\":{\"type\":\"output\"}},\"points\":[{\"interval\":{\"endTime\":\"$now\"},\"value\":{\"int64Value\":\"1000000\"}}]},
+    {\"resource\":{\"labels\":{\"model_user_id\":\"gemini-3.8-flash\"}},\"metric\":{\"labels\":{\"type\":\"input\"}},\"points\":[{\"interval\":{\"endTime\":\"$now\"},\"value\":{\"int64Value\":\"5000\"}}]}]}" \
+    > "$FAKE_HOME/claude-api/vtok/timeSeries"
+}
+
+begin "vertex prices Monitoring tokens against the credit and the budget"
+make_gcloud
+make_curl
+seed_vertex_config
+seed_vertex_response
+set_providers vertex
+run_plugin
+expect_contains "**Vertex AI**"
+# US$18 at 10 to the dollar leaves 720 of 1000: 28% of the credit used,
+# with half the trial gone, and 180 of a 1000 budget this month.
+expect_contains "Credit:     [████░░░░│░░░░░░░]  28% used"
+expect_contains "Ends $(date -j -v+10d '+%-d %b') 00:00"
+expect_contains "Month:"
+expect_contains "18% used"
+expect_contains "Resets 1 "
+expect_contains "≈ NT\$720 credit left · NT\$180 of NT\$1000 this month · +5k tokens on unpriced models"
+expect_contains "Vertex fetched at"
+expect_check "access token stays out of curl's argv" sh -c \
+  "! grep -q vtok '$FAKE_HOME/curl-argv'"
+
+begin "vertex falls back to its ledger when Monitoring fails"
+make_gcloud
+make_curl
+seed_vertex_config
+printf '%s\tgemini-4-neon\toutput\t1000000\n' "$(date -u +%Y-%m-%d)" \
+  > "$FAKE_HOME/.config/ration/vertex-ledger.tsv"
+touch -t 202601010000 "$FAKE_HOME/.config/ration/vertex-ledger.tsv"
+set_providers vertex
+run_plugin
+# US$15 from the ledger: 750 left, 25% used.
+expect_contains "25% used"
+expect_contains "cached from"
+
+begin "vertex without a config stays out of the menu"
+make_gh_ok
+set_providers copilot vertex
+run_plugin
+expect_contains "**Copilot**"
+expect_not_contains "**Vertex AI**"
+
 begin "all providers implement the shared lifecycle contract"
 expect_check "provider registry is missing" grep -qF \
-  'PROVIDERS=("copilot" "codex" "claude" "antigravity")' "$PLUGIN"
-for provider in copilot codex claude antigravity; do
+  'PROVIDERS=("copilot" "codex" "claude" "antigravity" "vertex")' "$PLUGIN"
+for provider in copilot codex claude antigravity vertex; do
   contract_ok=true
   for hook in fetch export postprocess label logo has_data rows update_header render takeover settings present welcome; do
     grep -qE "^${provider}_${hook}\\(\\)" "$PLUGIN" || contract_ok=false
